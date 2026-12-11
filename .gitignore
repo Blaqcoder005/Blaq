@@ -1,0 +1,8 @@
+blaq.env
+*.env
+.env*
+.blaq_backup/
+__pycache__/
+*.pyc
+*.bak*
+limits.json
