@@ -41,7 +41,7 @@ load_dotenv("blaq.env")
 WORKSPACE_ROOT = Path(os.getenv("BLAQ_ROOT") or Path.home()).expanduser().resolve()
 BLOCKED = ["rm -rf", "mkfs", "shutdown", "reboot"]
 MAX_TOKENS = 4096        # was 1024: long files were silently truncated
-MAX_STEPS = 6            # max tool round-trips per agent
+MAX_STEPS = int(os.getenv("BLAQ_AGENT_STEPS", "10"))   # v8-steps: max tool round-trips per agent
 REQUEST_TIMEOUT = 60
 NEEDS_PROOF = {"code_agent", "file_agent"}
 TRUNCATED = ("length", "max_tokens")
@@ -79,6 +79,9 @@ def resolve_path(p: str, must_be_inside: bool = True) -> Path:
         path = base / path
     path = path.resolve()
     if must_be_inside:
+        if base == WORKSPACE_ROOT and not os.getenv("BLAQ_ALLOW_WRITE_AT_ROOT"):  # v7-root
+            raise PermissionError("no active project folder, so writing in %s is refused. "
+                                  "Run `mem use <project>` first" % base)
         fence = WORKSPACE_ROOT if os.getenv("BLAQ_ALLOW_OUTSIDE_PROJECT") else base
         if path != fence and fence not in path.parents:
             what = "the workspace" if fence == WORKSPACE_ROOT else "the active project"
@@ -140,6 +143,9 @@ You write clean, commented, production-ready code.
 
 The task message states the WORKING DIRECTORY. Relative paths resolve there; writes outside it are rejected.
 Never write a path that repeats the project's folder name or starts with /home.
+Follow the PROJECT BRIEF in the task message: same language (never TypeScript in a JavaScript project), same
+libraries, same style. If the file you must write already exists, or you must match its helpers, send
+READ: path first and wait for the result. Never ask the user for file contents: read them yourself.
 
 To create or overwrite a file, reply with exactly this format and nothing else:
 WRITE: path/to/file.py
@@ -358,12 +364,30 @@ def _feedback(f):
 
 
 # ── TOOLS ──
+READ_THIS_RUN = set()   # v7-reads: files an agent has read in this run (overwriting needs a prior read)
+PROJECT_BRIEF = ""      # v7-brief: filled by run_multi_agent, shown to every agent
+
+
 def tool_read(path: str):
     try:
         p = resolve_path(path, must_be_inside=False)
         if guards.is_secret_file(p):
             return _fact("read", p, False, "BLOCKED: looks like a secrets file (.env, key, token); not read")
+        if not p.exists() and " " in str(path).strip():  # v8-read: 'file.py 2026-01-01 (if exists)' style slips
+            alt = resolve_path(str(path).strip().split(" ")[0], must_be_inside=False)
+            if alt.exists() and not guards.is_secret_file(alt):
+                p = alt
+        if p.is_dir():
+            names = sorted(x.name + ("/" if x.is_dir() else "") for x in p.iterdir() if x.name not in SURVEY_SKIP)[:80]
+            return _fact("read", p, True, "directory listing (%d entries)" % len(names), "\n".join(names))
+        seen_here = getattr(_SCOPE, "read", None)
+        if seen_here is not None:
+            if str(p) in seen_here:
+                return _fact("read", p, True, "already read earlier in this task and unchanged. Stop re-reading: use what you have and WRITE now",
+                             "(unchanged; see your earlier TOOL RESULTS)")
+            seen_here.add(str(p))
         data = p.read_text(encoding="utf-8")
+        READ_THIS_RUN.add(str(p))
         shown = data[:6000]
         note = f"read {len(data)} chars" + (" (showing first 6000)" if len(data) > 6000 else "")
         return _fact("read", p, True, note, shown)
@@ -376,13 +400,25 @@ def tool_write(path: str, content: str):
         p = resolve_path(path)  # must stay inside WORKSPACE_ROOT
         if guards.is_secret_path(p):
             return _fact("write", p, False, "BLOCKED: agents don't write secrets files (.env, keys, tokens)")
+        sc = getattr(_SCOPE, "paths", None)  # v8-scope-check
+        if sc:
+            rel = os.path.relpath(str(p), str(blaqmem.base_dir()))
+            if not any(rel == t or rel.endswith("/" + t) or t.endswith("/" + rel) for t in sc):
+                return _fact("write", p, False, "REFUSED: your task names only %s. Do not write other files; "
+                             "the system adds separate steps for wiring." % ", ".join(sorted(sc)))
         existed = p.exists()
+        if existed and str(p) not in READ_THIS_RUN:  # v7-overwrite
+            return _fact("write", p, False, "REFUSED: this file already exists and you have not read it. "
+                         "Send `READ: %s` first, then WRITE the complete file again keeping the existing code." % p)
         p.parent.mkdir(parents=True, exist_ok=True)
         data = content.encode("utf-8")
         p.write_bytes(data)
         # Verify on disk — don't trust that the write "worked".
         if not p.is_file() or p.read_bytes() != data:
             return _fact("write", p, False, "verification failed: file on disk does not match")
+        READ_THIS_RUN.add(str(p))  # v8-reread-after-write: the agent knows what it just wrote, so it may fix it
+        if getattr(_SCOPE, "read", None) is not None:
+            _SCOPE.read.discard(str(p))
         return _fact("write", p, True, f"{len(data)} bytes" + (" (overwrote existing)" if existed else " (new file)"))
     except Exception as e:
         return _fact("write", path, False, str(e))
@@ -689,7 +725,11 @@ def run_agent(agent_key: str, task: str, context: str = "", providers=None, prov
     Returns {"text": final model text, "facts": [...], "error": str|None}."""
     agent = AGENT_DEFINITIONS[agent_key]
     custom = agent.get("tools") is not None
+    _SCOPE.paths = _task_paths(task) if agent_key == "code_agent" else None  # v8-scope-set
+    _SCOPE.read = set()
     parts = ["WORKING DIRECTORY: %s  (relative paths resolve here; writes outside it are refused)" % blaqmem.base_dir()]
+    if PROJECT_BRIEF:  # v7-brief-use
+        parts.append(PROJECT_BRIEF)
     if context:
         parts.append(context)
     mem = blaqmem.context_block().strip()
@@ -702,6 +742,8 @@ def run_agent(agent_key: str, task: str, context: str = "", providers=None, prov
     parts.append("Task: " + task)
     messages = [{"role": "user", "content": "\n\n".join(parts)}]
     facts, text, error, fab, written, seen = [], "", None, 0, set(), set()
+    asks = 0
+    fixes = 0  # v8-fixes
 
     for _ in range(MAX_STEPS):
         try:
@@ -730,12 +772,31 @@ def run_agent(agent_key: str, task: str, context: str = "", providers=None, prov
         repeat = bool(step_facts) and all(f["tool"] == "write" and f["ok"] and f["target"] in written for f in step_facts)
         written.update(f["target"] for f in step_facts if f["tool"] == "write" and f["ok"])
         facts.extend(step_facts)
+        if (not step_facts and asks < 2 and (agent_key in NEEDS_PROOF or agent.get("needs_proof"))
+                and not any(f["ok"] and f["tool"] == "write" for f in facts)):  # v8-nudge
+            asks += 1  # v7-asks
+            messages.append({"role": "assistant", "content": text})
+            messages.append({"role": "user", "content": "Nobody will send you files. Use READ: path to read what you need "
+                             "(see the PROJECT BRIEF for the layout), then WRITE the file. Reply with a tool call now."})
+            continue
         if not step_facts or repeat:
             break  # no tool calls (or only repeats) -> this is the final answer
         if all(f.get("repeat") for f in step_facts):
             break  # the model is looping on a command that already failed: stop instead of wasting calls
 
         if agent_key == "code_agent" and all(f["tool"] == "write" and f["ok"] for f in step_facts):
+            probs = []  # v8-importcheck
+            for f in step_facts:
+                probs += ["%s: %s" % (Path(f["target"]).name, m) for m in check_imports(f["target"])]
+            if probs and fixes < 2:
+                fixes += 1
+                messages.append({"role": "assistant", "content": text})
+                messages.append({"role": "user", "content": (
+                    "CHECK FAILED (run by the system on the file you just wrote):\n" + "\n".join(probs)
+                    + "\nRead what you need with READ:, then WRITE the corrected complete file again.")})
+                continue
+            if probs:
+                facts.append(_fact("check", step_facts[0]["target"], False, "; ".join(probs)[:300]))
             text = ""
             break
 
@@ -757,10 +818,10 @@ def run_agent(agent_key: str, task: str, context: str = "", providers=None, prov
 
     return {"text": text, "facts": facts, "error": error}
 
-def _status(r: dict) -> str:
+def _status(r: dict) -> str:  # v8-status
     if r.get("error"):
         return "failed"
-    if any(not f["ok"] for f in r["facts"]):
+    if _unresolved(r):
         return "partial"
     return "ok"
 
@@ -871,6 +932,218 @@ def _debug_pass(results: dict, providers, provider_idx, ask=None):
     return dict(debugger.LAST)
 
 
+# ── v8: import check, write scope, wiring, build check, next steps ──
+import ast as _ast
+import sys as _sys
+
+_SCOPE = threading.local()   # v8-scope: limits that belong to the agent running in this thread
+PKG_ALIASES = {"jose": "python-jose", "PIL": "pillow", "yaml": "pyyaml", "dotenv": "python-dotenv",
+               "multipart": "python-multipart", "jwt": "pyjwt", "cv2": "opencv-python", "sklearn": "scikit-learn",
+               "bs4": "beautifulsoup4", "dateutil": "python-dateutil", "magic": "python-magic", "fitz": "pymupdf",
+               "psycopg2": "psycopg2-binary", "googleapiclient": "google-api-python-client", "pg8000": "pg8000"}
+TRANSITIVE_OK = {"starlette", "pydantic", "pydantic_core", "typing_extensions", "anyio", "sniffio", "click", "h11",
+                 "annotated_types"}
+
+
+def _task_paths(task):
+    # the one file the task is about: the path right after a verb (write/create/modify...), else the first path named
+    ext = r"[\w./-]+\.(?:py|jsx?|tsx?|css|sql|md|json|txt|html)\b"
+    m = re.search(r"\b(?:write|create|modify|update|edit|implement|build|fix|rewrite|refactor|add)\s+(?:the\s+|a\s+|new\s+)?(?:file\s+)?`?(" + ext + ")", task, re.I)
+    first = m.group(1) if m else (re.search(ext, task) or [None])[0]
+    return {re.sub(r"^(\./)+", "", first)} if first else None
+
+
+def _req_names(start, base):
+    d = start
+    while True:
+        rq = d / "requirements.txt"
+        if rq.is_file():
+            names = set()
+            for line in rq.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.split("#")[0].strip()
+                if line and not line.startswith("-"):
+                    names.add(re.split(r"[=<>~!;\[\s@]", line)[0].lower().replace("_", "-"))
+            return names
+        if d == base or d.parent == d:
+            return None
+        d = d.parent
+
+
+def check_imports(p):
+    # problems in a freshly written .py file: syntax errors, and imports the project does not have
+    p = Path(str(p))
+    if p.suffix != ".py" or not p.is_file():
+        return []
+    try:
+        tree = _ast.parse(p.read_text(encoding="utf-8"))
+    except SyntaxError as e:
+        return ["syntax error on line %s: %s" % (e.lineno, e.msg)]
+    std = getattr(_sys, "stdlib_module_names", None)
+    base = blaqmem.base_dir()
+    reqs = _req_names(p.parent, base)
+    if std is None or reqs is None:
+        return []
+    local, d = set(), p.parent
+    while True:
+        try:
+            for x in d.iterdir():
+                local.add(x.stem if x.is_file() and x.suffix == ".py" else x.name)
+        except OSError:
+            pass
+        if d == base or d.parent == d:
+            break
+        d = d.parent
+    bad = []
+    for node in _ast.walk(tree):
+        mods = []
+        if isinstance(node, _ast.Import):
+            mods = [a.name for a in node.names]
+        elif isinstance(node, _ast.ImportFrom) and node.level == 0 and node.module:
+            mods = [node.module]
+        for m in mods:
+            top = m.split(".")[0]
+            dist = PKG_ALIASES.get(top, top).lower().replace("_", "-")
+            if (top in std or top in local or top == "__future__" or dist in reqs
+                    or top.lower().replace("_", "-") in reqs
+                    or ("fastapi" in reqs and top in TRANSITIVE_OK)):
+                continue
+            if top not in bad:
+                bad.append(top)
+    if not bad:
+        return []
+    return ["imports %s, which is not in requirements.txt (this project's packages: %s). Use what the project already "
+            "uses (look at how routes/files.py or routes/auth.py talk to the database)."
+            % (", ".join(bad), ", ".join(sorted(reqs)[:15]))]
+
+
+def add_wiring(subtasks, root):
+    # new route modules / pages need to be registered, or they exist but nothing can reach them
+    pages, routers, order = {}, {}, []
+    for st in subtasks:
+        if st.get("agent") != "code_agent":
+            continue
+        for pre, name in re.findall(r"([\w./-]*?)pages/(\w+)\.jsx", st["task"]):
+            pages.setdefault(pre + "App.jsx", []).append(name)
+        for pre, name in re.findall(r"([\w./-]*?)routes/(\w+)\.py", st["task"]):
+            routers.setdefault(pre + "main.py", []).append(name)
+    new = []
+    for app, names in pages.items():
+        fp = root / app
+        miss = [n for n in dict.fromkeys(names) if fp.is_file() and ("pages/" + n) not in fp.read_text(encoding="utf-8", errors="replace")]
+        if miss and not any(app in st["task"] for st in subtasks):
+            new.append({"agent": "code_agent", "task": (
+                "modify %s: add the import and a <Route> for the new pages %s (URL path = lowercase page name, e.g. /%s), "
+                "inside the same protected layout route that the Dashboard uses. READ the file first and keep every "
+                "existing route and import unchanged." % (app, ", ".join(miss), miss[0].lower()))})
+    for mp, names in routers.items():
+        fp = root / mp
+        miss = [n for n in dict.fromkeys(names) if fp.is_file() and ("%s.router" % n) not in fp.read_text(encoding="utf-8", errors="replace")]
+        if miss and not any(mp in st["task"] for st in subtasks):
+            new.append({"agent": "code_agent", "task": (
+                "modify %s: import the new route modules %s from routes and register each with app.include_router(<name>.router), "
+                "following the existing include_router lines. READ the file first and change nothing else." % (mp, ", ".join(miss)))})
+    if not new:
+        return subtasks
+    print("%s  + %d wiring step(s) added so the new files are actually reachable%s" % (GR, len(new), R))
+    at = next((i for i, st in enumerate(subtasks) if st.get("agent") == "summary_agent"), len(subtasks))
+    return subtasks[:at] + new + subtasks[at:]
+
+
+def frontend_check(results):
+    # build the frontend into a temp folder (dist/ untouched) when JS/JSX/CSS files were written
+    import shutil as _sh, tempfile
+    paths = [Path(f["target"]) for r in results.values() for f in r["facts"]
+             if f["tool"] == "write" and f["ok"] and Path(f["target"]).suffix in (".js", ".jsx", ".css")]
+    pkg = next((d for p in paths for d in [p.parent, *p.parents] if (d / "package.json").is_file()), None)
+    if not pkg or not (pkg / "node_modules").is_dir():
+        return None
+    ans = input("%sBuild-check the frontend in %s? (vite build into a temp folder, dist/ is not touched) (y/n): %s" % (Y, pkg, R))
+    if ans.strip().lower() != "y":
+        return None
+    out = tempfile.mkdtemp(prefix="blaq_build_")
+    print("%s  building (can take a minute on a phone)...%s" % (GR, R))
+    try:
+        pr = subprocess.run(["npx", "--no-install", "vite", "build", "--outDir", out, "--emptyOutDir"],
+                            cwd=str(pkg), capture_output=True, text=True, timeout=300)
+        text = re.sub(r"\x1b\[[0-9;]*m", "", (pr.stdout or "") + "\n" + (pr.stderr or "")).strip()
+        ok = pr.returncode == 0
+        detail = "frontend builds" if ok else "build failed: " + text[-700:]
+    except Exception as e:
+        ok, detail = False, "could not run the build: %s" % e
+    finally:
+        _sh.rmtree(out, ignore_errors=True)
+    r = {"text": "", "facts": [_fact("check", pkg / "(vite build)", ok, detail)], "error": None,
+         "name": "Build Agent", "icon": "🏗", "task": "build-check " + pkg.name}
+    return r
+
+
+def _unresolved(r):
+    # failed facts that were not later fixed (a refused write followed by a good write is not a failure)
+    ok_w = {f["target"] for f in r["facts"] if f["tool"] == "write" and f["ok"]}
+    any_w = bool(ok_w)
+    bad = []
+    for f in r["facts"]:
+        if f["ok"]:
+            continue
+        if f["tool"] == "write" and f["target"] in ok_w:
+            continue
+        if f["tool"] == "read" and any_w:      # probing for files that do not exist is harmless once it wrote something
+            continue
+        bad.append(f)
+    return bad
+
+
+def next_steps(results):
+    lines, wrote = [], 0
+    for i in sorted(results):
+        r = results[i]
+        wrote += sum(1 for f in r["facts"] if f["tool"] == "write" and f["ok"])
+        if r.get("error"):
+            lines.append("- %s: %s -> %s" % (r["name"], r["task"][:70], str(r["error"])[:140].replace("\n", " ")))
+        for f in _unresolved(r)[:3]:
+            lines.append("- %s %s: %s" % (f["tool"], f["target"], f["detail"][:200].replace("\n", " ")))
+    out = ["%s── Next steps (written by code from the verified results, not by a model) ──%s" % (M, R),
+           "Files written and verified: %d" % wrote]
+    out += lines or ["Nothing failed."]
+    out.append("Review: `git diff` (and `git status` for new files) before you run it. Re-run failed steps with `retry`.")
+    return "\n".join(out)
+
+
+SURVEY_SKIP = {"node_modules", ".git", "__pycache__", "dist", "build", ".venv", "venv", "storage", ".cache"}
+
+
+def survey_project(root: Path) -> str:
+    """Facts read by code (not by a model): folder tree, language mix, dependency files."""
+    lines, exts = [], {}
+    for dp, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SURVEY_SKIP and not d.startswith("."))
+        depth = len(Path(dp).relative_to(root).parts)
+        if depth > 3:
+            dirs[:] = []
+            continue
+        for f in sorted(files):
+            p = Path(dp) / f
+            if guards.is_secret_path(p) or f in ("package-lock.json", "output.css") or f.endswith((".pyc", ".swp", ".map")):
+                continue
+            exts[p.suffix.lower()] = exts.get(p.suffix.lower(), 0) + 1
+            if len(lines) < 120:
+                lines.append(str(p.relative_to(root)))
+    out = ["PROJECT BRIEF (read from disk by code; this is the real project, not a guess):",
+           "Existing files:\n" + ("\n".join("  " + l for l in lines) if lines else "  (none: empty folder)")]
+    ts = exts.get(".ts", 0) + exts.get(".tsx", 0)
+    js = exts.get(".js", 0) + exts.get(".jsx", 0)
+    if js and not ts:
+        out.append("Language rule: the frontend is JavaScript (.js/.jsx). NEVER write .ts/.tsx or TypeScript syntax.")
+    for name in ("backend/requirements.txt", "requirements.txt", "frontend/package.json", "package.json", "backend/config.py"):
+        fp = root / name
+        if fp.is_file() and not guards.is_secret_path(fp):
+            try:
+                out.append("--- %s ---\n%s" % (name, fp.read_text(encoding="utf-8")[:1500]))
+            except OSError:
+                pass
+    return "\n".join(out)[:6000]
+
+
 def run_multi_agent(user_task: str, providers: list, provider_idx: int = 0):
     """
     1. Orchestrator breaks the task into subtasks (built-in agents and/or custom specialists)
@@ -880,8 +1153,15 @@ def run_multi_agent(user_task: str, providers: list, provider_idx: int = 0):
     Returns the report string, or None if the task couldn't be broken down.
     """
     blaqmem.configure(providers)
+    global PROJECT_BRIEF  # v7-survey
+    if blaqmem.base_dir() == WORKSPACE_ROOT and not os.getenv("BLAQ_ALLOW_WRITE_AT_ROOT"):
+        print("%s⚠  No active project folder (working in %s). Run `mem projects`, then `mem use <name>`.%s\n" % (RE, blaqmem.base_dir(), R))
+        return None
+    READ_THIS_RUN.clear()
+    PROJECT_BRIEF = survey_project(blaqmem.base_dir())
+    print("%s  Working in: %s%s" % (GR, blaqmem.base_dir(), R))
     print("\n%s%s🧠 Orchestrator analyzing task...%s\n" % (C, B, R))
-    request = "%s\n\nPROJECT ROOT (all relative paths resolve here): %s" % (user_task, blaqmem.base_dir())
+    request = "%s\n\nPROJECT ROOT (all relative paths resolve here): %s\n\n%s" % (user_task, blaqmem.base_dir(), PROJECT_BRIEF)  # v7-survey2
     subtasks = []
     for attempt in range(3):                         # a weak model may not return a plan: try other providers
         try:
@@ -901,6 +1181,7 @@ def run_multi_agent(user_task: str, providers: list, provider_idx: int = 0):
         print("%s⚠  No provider produced a plan. Running as single agent.%s\n" % (RE, R))
         return None
 
+    subtasks = add_wiring(subtasks, blaqmem.base_dir())  # v8-wiring
     for i, st in enumerate(subtasks):               # turn custom specs into registered agents
         if st["agent"] == "custom":
             st["agent"] = register_custom(st, i)
@@ -983,11 +1264,16 @@ def run_multi_agent(user_task: str, providers: list, provider_idx: int = 0):
         r["status"] = _status(r)
         results[len(subtasks) + 100] = r
 
+    fb = frontend_check(results)  # v8-build
+    if fb:
+        fb["status"] = _status(fb)
+        results[len(subtasks) + 101] = fb
+
     report = build_report(results)
     print("\n%s%s── Verified report ──%s" % (M, B, R))
     print(report + "\n")
 
-    if summary_tasks:
+    if summary_tasks and os.getenv("BLAQ_MODEL_SUMMARY"):  # v8-summary
         print("%s%s📋 Summary Agent compiling final report...%s\n" % (C, B, R))
         try:
             summary, _ = call_model(
@@ -1003,7 +1289,9 @@ def run_multi_agent(user_task: str, providers: list, provider_idx: int = 0):
         print("%s%s%s\n" % (G, summary, R))
         return "%s\n\n%s" % (report, summary)
 
-    return report
+    steps = next_steps(results)  # v8-nextsteps
+    print(steps + "\n")
+    return report + "\n\n" + steps
 
 
 def _cap(base: str, text: str) -> str:

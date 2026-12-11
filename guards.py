@@ -62,11 +62,13 @@ def annotate_reply(reply: str) -> str:
     if re.search("[\u2705\u2714\u2611]", out):
         out += "\n\n(Note: this is the model's own text. Checkmarks in it are NOT verified by Blaq; only the '── Verified report ──' is.)"
     return out
-_ACTION_READ = re.compile(r"^ACTION:[ \t]*read[ \t]+(\S.*)$", re.M)
+_ACTION_READ = re.compile(r"^(?:ACTION:[ \t]*)?read[ \t]+(\S.*)$", re.M | re.I)  # v7-read
+_READ_TAIL = re.compile(r"[ \t]*(?:2>|\|\||&&|\||;|>).*$")
 
 
 def _action_read(m):
     arg = m.group(1).strip()
+    arg = _READ_TAIL.sub("", arg).strip()  # v7-readtail
     return "READ: " + arg if ("/" in arg or arg.startswith(("~", "."))) else m.group(0)
 
 
@@ -75,6 +77,9 @@ def normalize_reply(text: str) -> str:
     a tool call glued onto the end of a sentence ('Let me look.ACTION: ls'), and 'ACTION: read path'."""
     text = _INLINE_TOOL.sub("\n", strip_thoughts(text))
     text = _ACTION_READ.sub(_action_read, text)
+    text = re.sub(r"^READ:[ \t]*(.*)$", lambda m: "READ: " + _READ_TAIL.sub("", m.group(1)).strip(), text, flags=re.M)  # v7-readclean
+    text = re.sub(r"^[ \t]*\*\*[ \t]*(READ|ACTION|RECALL):[ \t]*([^*\n]*?)[ \t]*\*\*.*$",  # v8-bold
+                  lambda m: m.group(1) + ": " + m.group(2), text, flags=re.M)
     text = _FIX_ACTION_PREFIX.sub(lambda m: m.group(1).upper() + ":", text)
     text = _FIX_BOLD.sub(lambda m: m.group(1).upper() + ":", text)
     return _FIX_NO_COLON.sub(r"WRITE: \1\n\2", text)

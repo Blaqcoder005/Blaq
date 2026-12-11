@@ -311,7 +311,7 @@ def skip_reason(path: Path):
         return "secret"
     if name in LOCKFILES:
         return "lockfile"
-    if name.endswith((".min.js", ".min.css", ".map")):
+    if name.endswith((".min.js", ".min.css", ".map")) or name == "output.css":  # v7-css
         return "minified"
     ext = path.suffix.lower()
     if ext:
@@ -722,7 +722,7 @@ def handle_command(arg, providers=None):
             if not rows:
                 print("  no projects yet. Try: mem learn ~/YourProject")
             for n, rt, tot, wv in rows:
-                print("  %s%s%s  %s  (%d chunks, %d with vectors)" % ("* " if n == get_active() else "  ", n, "", rt, tot, wv))
+                print("  %s%s%s  %s  (%d chunks, %d with vectors)" % ("* " if (n == get_active() and get_active_root()) else ("! " if n == get_active() else "  "), n, "", rt, tot, wv))
         elif cmd == "use":
             ensure_schema()
             row = _run("SELECT root FROM projects WHERE name = %s", (rest[0],)) if rest else None

@@ -235,6 +235,8 @@ FATAL_CODES = {
 }
 MAX_REPLY_TOKENS = int(os.getenv("BLAQ_MAX_TOKENS", "4096"))
 last_finish = ""   # finish_reason of the latest reply ("length" = cut off)
+current_task = ""  # v7-task: the user's latest real request, pinned into every call
+files_read = []    # v7-task: files already read for it
 
 
 def ask_ai(user_input: str) -> str:
@@ -254,6 +256,11 @@ def ask_ai(user_input: str) -> str:
             break
 
         system = SYSTEM_PROMPT + blaqmem.TOOL_RULES + blaqmem.context_block()
+        if current_task:  # v7-pin
+            system += ("\n\n=== CURRENT TASK (pinned; the user's own words, never forget it) ===\n" + current_task[:1500]
+                       + ("\nFiles already read for it: " + ", ".join(files_read[-25:]) if files_read else "")
+                       + "\nWorking directory: " + str(blaqmem.base_dir())
+                       + "\nDo not re-read files listed above unless you need their exact text. Finish the task.\n")
         messages = [{"role": "system", "content": system},
                     *guards.trim_history(conversation, budget)]
         if nudge:
@@ -495,6 +502,8 @@ def handle_reply(reply: str):
         if kind == "READ":
             print(f"\n📄 Reading File: {arg}\n")
             content = read_file(arg)
+            if arg not in files_read:  # v7-readlog
+                files_read.append(arg)
             note = ""
             if len(content) > MAX_READ_CHARS:
                 note = f"[file is {len(content)} chars; showing the first {MAX_READ_CHARS}]"
@@ -593,6 +602,11 @@ def main():
         print(f"{GR}  • {p['name']}{R}")
     print()
     print(f"{GR}  Workspace: {WORKSPACE_ROOT}{R}")
+    _bd = blaqmem.base_dir()  # v7-banner
+    if _bd == WORKSPACE_ROOT:
+        print(f"{Y}  Working folder: {_bd}  (no active project: file writes are refused; use `mem use <project>`){R}")
+    else:
+        print(f"{G}  Working folder: {_bd}{R}")
     print(f"{G}✓ Darker than Black.....BLAQ{R}\n")
 
     while True:
@@ -601,6 +615,15 @@ def main():
 
             if not user_input:
                 continue
+
+            global current_task  # v7-input
+            if user_input.lower() in ("continue", "go on", "go ahead", "keep going") and current_task:
+                user_input = "Continue the current task. Do not start over and do not re-read files you already read."
+            elif (len(user_input) > 25 and user_input.split()[0].lower() not in
+                  ("mem", "debug", "provider", "limits", "history", "reset", "help", "clear", "retry", "exit")):
+                if len(user_input.split()) > 5 and not user_input.endswith("?"):
+                    current_task = user_input
+                    files_read.clear()
 
             # Built-in commands
             if user_input.lower() == "exit":
